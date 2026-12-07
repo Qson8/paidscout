@@ -27,7 +27,7 @@ current working directory).
 import argparse, json, os, sqlite3, sys, time, traceback, urllib.parse, urllib.request
 from datetime import date as date_cls
 
-VERSION = "0.2.4"
+VERSION = "0.3.0"
 
 DEFAULT_CONFIG = {
     "countries": ["us", "cn"],

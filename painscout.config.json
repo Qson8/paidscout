@@ -1,0 +1,92 @@
+{
+  "pages_per_app": 2,
+  "categories": [
+    {
+      "key": "meditation",
+      "name_zh": "冥想",
+      "name_en": "Meditation",
+      "prefix": "M",
+      "apps": [
+        [
+          "571800810",
+          "us",
+          "Calm"
+        ],
+        [
+          "493145008",
+          "us",
+          "Headspace"
+        ],
+        [
+          "337472899",
+          "us",
+          "Insight Timer"
+        ],
+        [
+          "1077776987",
+          "cn",
+          "潮汐 Tide"
+        ]
+      ],
+      "hn_queries": [
+        "meditation app subscription",
+        "calm app",
+        "headspace ai"
+      ],
+      "audience": "一念禅现有用户与小红书/TikTok 冥想人群（人工触达）",
+      "asset_hint": "自家产品一念禅所在品类：命中簇默认按「参考应用增强（一念禅）」方向判读，待 Skill 复核"
+    },
+    {
+      "key": "debt",
+      "name_zh": "负债记账",
+      "name_en": "Debt payoff",
+      "prefix": "D",
+      "apps": [
+        [
+          "491258643",
+          "us",
+          "Debt Payoff Planner"
+        ],
+        [
+          "6504497332",
+          "us",
+          "Debt Snowball Calculator"
+        ],
+        [
+          "1236155003",
+          "cn",
+          "鲨鱼记账"
+        ]
+      ],
+      "hn_queries": [
+        "debt payoff app",
+        "debt snowball spreadsheet"
+      ],
+      "audience": "小红书负债人群与小安账访谈招募池（人工触达）",
+      "asset_hint": "自家在研产品小安账/债见所在品类：命中簇默认按「参考应用增强（小安账）」方向判读，待 Skill 复核"
+    },
+    {
+      "key": "kidsdraw",
+      "name_zh": "儿童画",
+      "name_en": "Kids drawing animation",
+      "prefix": "C",
+      "apps": [
+        [
+          "6476923108",
+          "us",
+          "Drawings Alive"
+        ],
+        [
+          "6743614900",
+          "cn",
+          "像素蛋糕 PixCake"
+        ]
+      ],
+      "hn_queries": [
+        "kids drawing app animation"
+      ],
+      "audience": "抖音/小红书儿童画家长人群（人工触达）",
+      "asset_hint": "方向候选池在审方向（儿童画离线版）：命中簇默认按「全新应用」方向判读，待 Skill 复核"
+    }
+  ]
+}
