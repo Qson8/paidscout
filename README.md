@@ -39,15 +39,21 @@ subscription, no scraped login-walled data.**
 - **History & diffs** — everything lands in SQLite. Every run after the first
   reports rank changes, new entries, **rating-count deltas** (a comparatively
   honest download-velocity proxy), price and version changes. Trends are
-  windowed (7/30/90 days) and always labelled with the real span the stored
-  history supports — free feeds are snapshots, so no backfill is faked.
+  reported for fixed 3/7/30-day windows and always labelled with the real span
+  the stored history supports — free feeds are snapshots, so no backfill is
+  faked. The report also flags rank-vs-velocity divergence (DIVERGE) and
+  per-app baseline spikes/fades (today vs the app's own median daily rate).
 - **Free-but-earning watch** — the paid charts are blind to free apps that
   monetise via IAP, subscriptions or credits. PaidScout also lists free
   apps sitting on the top-grossing chart, with days-on-chart persistence
   (≤90 days), as category-demand evidence — presence proves earning, never
   amounts.
 - **Watchlist tracking** — keyword search positions and recent-review velocity
-  for the apps you care about (your candidates — and your own app).
+  for the apps you care about (your candidates — and your own app). Review
+  probes that go silent for ≥7 days are flagged SILENT (a failed probe is
+  still a failure, never a zero); each watchlist app also carries a baseline
+  (median daily rating delta) so spikes and fades are judged against the app
+  itself.
 - **First-pass filters** — offline/single-device heuristics from store copy,
   and a big-company flag, so solo-dev-replicable apps stand out from
   Mojang/Warner/Tencent-scale hits. Heuristics are labelled as such.
@@ -107,7 +113,9 @@ is a real run from the first day (2026-11-07, engine v0.2): US & CN paid
 top-50s, cross-source disagreement flags, keyword hits (e.g. a camera app
 that hit #3 on the US paid chart yet ranks only #43 for its own core
 keyword — external buzz, not store search), and watchlist review probes
-(failed probes are shown as "probe failed", never as fake zeros).
+(failed probes are shown as "probe failed", never as fake zeros; a probe
+that hits an empty shell retries with a spaced UA escalation and a 45s-gap
+second pass, same as the weekly module).
 
 ## Use it with an AI agent (Skill)
 
@@ -150,6 +158,14 @@ python3 painscout.py --dry-run        # console summary only
   they are manual-reading territory only.
 - An empty review feed is reported as a fetch failure, never as "zero
   complaints" — Apple's RSS intermittently returns empty shells for some apps.
+- **Persistence & cross-source resonance (display-only, never scored).** Once
+  4 weekly snapshots exist, each card reports how many prior snapshots it
+  also appeared in (persistence) and whether HN hits the same pain class
+  this week (cross-source resonance). The 6-point score and the ≥4 card
+  line are untouched — resonance is evidence, not points. (Fixed 2026-12-07:
+  the 2026-11-30 issue claimed "enabled" in one line and "still off" in two
+  others while computing neither; header, card text and snapshot now read a
+  single gate flag, and the snapshot carries a `resonance` field.)
 - Review quotes are de-identified (authors are never parsed) and stripped from
   the public weekly edition: [sample weekly report](examples/sample-painscout-weekly-2026-11-08.md).
 
@@ -159,7 +175,8 @@ python3 painscout.py --dry-run        # console summary only
 - Per-app detail pages (IAP list, description diffing between versions)
 - Sparkline-style rank history export (CSV)
 - Review probe: maintenance mode (failures are stored as NULL since 0.2.0; page-1 counts saturate at 50 for hot apps — a structural limit of the free feed)
-- PainScout: persistence + cross-source resonance scoring once 4+ weekly snapshots exist
+- PainScout: persistence + cross-source resonance now report as display-only
+  evidence once 4+ weekly snapshots exist (fixed 2026-12-07; never scored)
 
 PaidScout runs daily in production for its author's own research. If it
 helps you, a star helps it get found.

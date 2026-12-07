@@ -209,10 +209,65 @@ UNRESOLVED_ZH = ["还是不行", "一直没修", "更新后就", "更新完就",
 
 FAILURES = []
 
-def fetch_json(url, retries=3, timeout=25):
+# Persistence / cross-source resonance gate (fixed 2026-12-07): the two
+# signals are DISPLAY-ONLY evidence, never scored — the cold-start 6-point
+# scale and the >= 4 card line are untouched. They unlock once 4 weekly
+# snapshots exist (prior_snapshots >= 4; snapshot #4 was 2026-11-23, so
+# the 2026-11-30 issue was the first with the gate open). Before that,
+# report header, card text and snapshot must all say "停算" — and mean
+# it: no persistence/resonance field is computed at all.
+# (Not to be confused with cross-APP resonance: apps_hit already feeds
+# the unmet axis of the 6-point score. Cross-SOURCE resonance is new
+# evidence — the same pain class hit by HN this week as well.)
+RESONANCE_GATE_SNAPSHOTS = 4
+
+# Reviews-RSS request headers (diagnosed 2026-12-07): Apple serves
+# different cache variants of the customerreviews feed by UA class — the
+# same URL in the same minute returned an entry-less shell to the script
+# UA and 50/50 reviews to a browser UA (Headspace US, verified with curl
+# and urllib, 4/4 repeats each way), and the same URL+UA flips full/empty
+# within ~10 minutes (Calm US). The fallback UA is the one a real browser
+# sends, i.e. the same request the skill's preferred browser.open route
+# makes for this public feed; it is only tried after the honest
+# PainScout identifier gets an empty shell. Primary stays the honest
+# identifier on every first attempt.
+REVIEW_UA_PRIMARY = "PainScout/" + VERSION + " (+https://github.com/Qson8/paidscout)"
+REVIEW_UA_FALLBACK = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                      "AppleWebKit/537.36 (KHTML, like Gecko) "
+                      "Chrome/120.0 Safari/537.36")
+
+
+def prior_card_history(data_dir, today):
+    """{(category, class): [snapshot dates]} for cards in prior snapshots.
+    Today's file (a same-day re-run) is excluded; unreadable files are
+    skipped, never fatal."""
+    history = {}
+    try:
+        names = os.listdir(data_dir)
+    except OSError:
+        return history
+    for name in sorted(names):
+        if not (name.startswith("painscout-") and name.endswith(".json")):
+            continue
+        snap_date = name[len("painscout-"):-len(".json")]
+        if snap_date >= today:
+            continue
+        try:
+            with open(os.path.join(data_dir, name), encoding="utf-8") as f:
+                snap = json.load(f)
+        except Exception:
+            continue
+        for c in snap.get("cards", []) or []:
+            key = (c.get("category"), c.get("class"))
+            if key[0] and key[1]:
+                history.setdefault(key, []).append(snap.get("date", snap_date))
+    return history
+
+def fetch_json(url, retries=3, timeout=25, headers=None):
+    hdrs = dict(headers) if headers else {"User-Agent": REVIEW_UA_PRIMARY}
     for attempt in range(retries):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "PainScout/" + VERSION + " (+https://github.com/Qson8/paidscout)"})
+            req = urllib.request.Request(url, headers=hdrs)
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as e:
@@ -303,27 +358,59 @@ def deidentify(text, limit=140):
     t = " ".join(t.split())
     return t[:limit]
 
-def fetch_reviews(app_id, cc, pages=2):
+def _reviews_shell(data):
+    """True when a reviews-RSS payload carries no review entries at all
+    (entry-less shell: HTTP 200, valid JSON, feed without entries)."""
+    if not data:
+        return True
+    entries = (data.get("feed") or {}).get("entry") or []
+    return not any("im:rating" in e for e in entries)
+
+
+def _fetch_reviews_page(app_id, cc, page, headers):
+    url = (f"https://itunes.apple.com/{cc}/rss/customerreviews/id={app_id}"
+           f"/sortBy=mostRecent/page={page}/json")
+    return fetch_json(url, headers=headers)
+
+
+def fetch_reviews(app_id, cc, pages=2, prefer_fallback=False):
     """Recent reviews for one app from Apple's public reviews RSS.
     Returns list of dicts {rating, title, body, date} — author is dropped
     at parse time. Empty list + FAILURES entry means the feed failed,
-    which is distinguishable from a true zero."""
+    which is distinguishable from a true zero.
+
+    Escalation (diagnosed 2026-12-07): the feed intermittently returns an
+    entry-less shell per (app, storefront, UA class, time) — the same
+    URL+UA flips full/empty within minutes, and a browser UA sometimes
+    gets a full feed where the script UA gets a shell. Page 1 therefore
+    retries spaced (4s, 8s) and then with the fallback UA class before
+    the probe is recorded as failed; later pages reuse whichever UA
+    worked. prefer_fallback=True (second pass) tries the fallback UA
+    first with no long waits — the gap already happened between passes.
+    """
     out = []
+    ua_order = ([{"User-Agent": REVIEW_UA_FALLBACK}, {"User-Agent": REVIEW_UA_PRIMARY}]
+                if prefer_fallback else
+                [{"User-Agent": REVIEW_UA_PRIMARY}, {"User-Agent": REVIEW_UA_FALLBACK}])
+    attempts = ([(0, ua_order[0]), (0, ua_order[1])] if prefer_fallback else
+                [(0, ua_order[0]), (4, ua_order[0]), (8, ua_order[1])])
+    ua_worked = ua_order[0]
     for p in range(1, pages + 1):
-        url = (f"https://itunes.apple.com/{cc}/rss/customerreviews/id={app_id}"
-               f"/sortBy=mostRecent/page={p}/json")
-        data = fetch_json(url)
-        if data and p == 1 and not any("im:rating" in e for e in
-                                       ((data.get("feed") or {}).get("entry") or [])):
-            # Apple's reviews RSS intermittently returns an entry-less shell
-            # for some app/storefront pairs — retry spaced before recording
-            # the probe as failed (it stays a failure, never a fake zero).
-            for wait in (4, 8):
-                time.sleep(wait)
-                data = fetch_json(url) or data
-                if any("im:rating" in e for e in
-                       ((data.get("feed") or {}).get("entry") or [])):
+        data = None
+        if p == 1:
+            for wait, headers in attempts:
+                if wait:
+                    time.sleep(wait)
+                data = _fetch_reviews_page(app_id, cc, p, headers) or data
+                if not _reviews_shell(data):
+                    ua_worked = headers
                     break
+        else:
+            data = _fetch_reviews_page(app_id, cc, p, ua_worked)
+            if _reviews_shell(data) and ua_worked is not ua_order[1]:
+                data = _fetch_reviews_page(app_id, cc, p, ua_order[1]) or data
+                if not _reviews_shell(data):
+                    ua_worked = ua_order[1]
         if not data:
             continue
         entries = (data.get("feed") or {}).get("entry") or []
@@ -343,7 +430,11 @@ def fetch_reviews(app_id, cc, pages=2):
             })
             got += 1
         if got == 0 and p == 1:
-            FAILURES.append(f"reviews empty: {cc} id={app_id} page1")
+            # Guarded: the second pass re-probes the same app, and a
+            # still-empty feed must not list the same failure twice.
+            entry = f"reviews empty: {cc} id={app_id} page1"
+            if entry not in FAILURES:
+                FAILURES.append(entry)
         time.sleep(0.4)
     return out
 
@@ -408,48 +499,65 @@ DEFAULT_CONFIG = {
     ],
 }
 
+def _new_classes():
+    return {k: {"count": 0, "apps": set(), "workaround": 0, "payment": 0,
+                "unresolved": 0, "noise": 0, "concrete": 0, "quotes": [],
+                "low_star": 0}
+            for k in TAXONOMY}
+
+
+def _absorb_reviews(classes, reviews, label):
+    """Classify 1-3 star reviews into the shared classes dict.
+    Returns the number of kept (1-3 star) reviews absorbed. Used by the
+    first probe and by the second-pass re-probe alike, so a recovered
+    app merges into exactly the same counters."""
+    kept = [r for r in reviews if r["rating"] <= 3]
+    for r in kept:
+        text = (r["title"] + " " + r["body"]).strip()
+        cats, signals = classify_text(text)
+        noise = is_noise_only(text, cats, signals)
+        for cls in cats:
+            s = classes[cls]
+            if noise:
+                s["noise"] += 1
+                continue
+            s["count"] += 1
+            s["apps"].add(label)
+            if signals["workaround"]:
+                s["workaround"] += 1
+            if signals["payment"]:
+                s["payment"] += 1
+            if signals["unresolved"]:
+                s["unresolved"] += 1
+            if len(text) >= 80:
+                s["concrete"] += 1
+            if len(s["quotes"]) < 12:
+                s["quotes"].append({
+                    "text": deidentify(r["title"] + " — " + r["body"]),
+                    "app": label, "strong": signals["workaround"] or signals["payment"],
+                    "rating": r["rating"]})
+    return len(kept)
+
+
 def analyse_category(cat, pages):
     """Fetch + classify one seed category. Returns (stats, reviews_index)
     where stats[cat][app_label] counts and stats['classes'][cls] aggregates
     everything score_cluster / card rendering needs."""
     per_app = {}
-    classes = {k: {"count": 0, "apps": set(), "workaround": 0, "payment": 0,
-                   "unresolved": 0, "noise": 0, "concrete": 0, "quotes": [],
-                   "low_star": 0}
-               for k in TAXONOMY}
+    classes = _new_classes()
     total_fetched, total_kept = 0, 0
+    failed_apps = []
     for app_id, cc, label in cat["apps"]:
         reviews = fetch_reviews(app_id, cc, pages)
-        kept = [r for r in reviews if r["rating"] <= 3]
-        per_app[label] = {"fetched": len(reviews), "kept_1_3_star": len(kept),
+        kept_n = _absorb_reviews(classes, reviews, label)
+        per_app[label] = {"fetched": len(reviews), "kept_1_3_star": kept_n,
                           "id": app_id, "cc": cc}
         total_fetched += len(reviews)
-        total_kept += len(kept)
-        for r in kept:
-            text = (r["title"] + " " + r["body"]).strip()
-            cats, signals = classify_text(text)
-            noise = is_noise_only(text, cats, signals)
-            for cls in cats:
-                s = classes[cls]
-                if noise:
-                    s["noise"] += 1
-                    continue
-                s["count"] += 1
-                s["apps"].add(label)
-                if signals["workaround"]:
-                    s["workaround"] += 1
-                if signals["payment"]:
-                    s["payment"] += 1
-                if signals["unresolved"]:
-                    s["unresolved"] += 1
-                if len(text) >= 80:
-                    s["concrete"] += 1
-                if len(s["quotes"]) < 12:
-                    s["quotes"].append({
-                        "text": deidentify(r["title"] + " — " + r["body"]),
-                        "app": label, "strong": signals["workaround"] or signals["payment"],
-                        "rating": r["rating"]})
+        total_kept += kept_n
+        if not reviews:
+            failed_apps.append((app_id, cc, label))
     hn_counts = {}
+    hn_matched = {k: 0 for k in classes}
     for q in cat.get("hn_queries", []):
         hits = fetch_hn(q)
         matched = 0
@@ -458,14 +566,60 @@ def analyse_category(cat, pages):
             for cls in cats:
                 if cls in classes:
                     matched += 1
+                    hn_matched[cls] += 1
         hn_counts[q] = {"hits": len(hits), "pain_matched": matched}
         time.sleep(0.3)
     return {"per_app": per_app, "classes": classes,
             "total_fetched": total_fetched, "total_kept": total_kept,
-            "hn": hn_counts}
+            "hn": hn_counts, "hn_matched": hn_matched,
+            "failed_apps": failed_apps}
 
-def build_cards(cat, stats, today):
-    """Score every (category x class) cluster; >= 4 becomes a need-card."""
+
+# Gap before the second pass (2026-12-07 diagnosis): the reviews feed
+# flips full/empty on a minutes timescale, so a re-probe a minute later
+# can recover apps the first pass lost. 45s keeps the weekly run short.
+SECOND_PASS_GAP_S = 45
+
+
+def reprobe_failed_apps(cat_stats, cats, pages):
+    """Second pass over apps whose first probe came back empty: after a
+    gap, re-fetch each once with the fallback UA first and merge any
+    recovered reviews into the already-built stats (same counters as the
+    first pass). Returns recovery records {category, app, fetched, kept};
+    a matching 'reviews empty' FAILURES entry is withdrawn on recovery,
+    so the report never claims a failure for an app that delivered."""
+    recovered = []
+    failed = [(cat, app_id, cc, label)
+              for cat in cats
+              for (app_id, cc, label) in cat_stats[cat["key"]].get("failed_apps", [])]
+    if not failed:
+        return recovered
+    time.sleep(SECOND_PASS_GAP_S)
+    for cat, app_id, cc, label in failed:
+        reviews = fetch_reviews(app_id, cc, pages, prefer_fallback=True)
+        if not reviews:
+            continue
+        st = cat_stats[cat["key"]]
+        kept_n = _absorb_reviews(st["classes"], reviews, label)
+        st["per_app"][label] = {"fetched": len(reviews), "kept_1_3_star": kept_n,
+                                "id": app_id, "cc": cc}
+        st["total_fetched"] += len(reviews)
+        st["total_kept"] += kept_n
+        st["failed_apps"] = [f for f in st["failed_apps"]
+                             if not (f[0] == app_id and f[1] == cc)]
+        entry = f"reviews empty: {cc} id={app_id} page1"
+        if entry in FAILURES:
+            FAILURES.remove(entry)
+        recovered.append({"category": cat["key"], "app": label,
+                          "fetched": len(reviews), "kept": kept_n})
+        time.sleep(0.4)
+    return recovered
+
+def build_cards(cat, stats, today, resonance=None):
+    """Score every (category x class) cluster; >= 4 becomes a need-card.
+    resonance: {"enabled": bool, "prior_history": {(cat, cls): [dates]}}
+    or None (gate closed) — resonance is display-only evidence, never
+    part of the 6-point score."""
     cards, observed = [], []
     for cls, s in stats["classes"].items():
         if s["count"] == 0 and s["noise"] == 0:
@@ -485,12 +639,21 @@ def build_cards(cat, stats, today):
         cls, s, sc = row["class"], row["stats"], row["score"]
         spec = TAXONOMY[cls]
         quotes = sorted(s["quotes"], key=lambda q: (not q["strong"], -len(q["text"])))[:3]
+        res = {"enabled": False, "persistence_weeks": 0, "hn_matched": 0,
+               "cross_source": False}
+        if resonance and resonance.get("enabled"):
+            prior = resonance.get("prior_history", {}).get((cat["key"], cls), [])
+            hn_m = (stats.get("hn_matched") or {}).get(cls, 0)
+            res = {"enabled": True, "persistence_weeks": len(prior),
+                   "prior_card_dates": sorted(prior),
+                   "hn_matched": hn_m, "cross_source": hn_m >= 1}
         out.append({
             "id": f"{cat['prefix']}-E{i}",
             "date": today, "category": cat["key"], "category_zh": cat["name_zh"],
             "class": cls, "pain_zh": spec["name_zh"], "pain_en": spec["name_en"],
             "headline": f"{cat['name_zh']}用户在骂：{spec['name_zh']}",
             "score": sc, "evidence_strength": row["evidence"],
+            "resonance": res,
             "count": s["count"], "noise": s["noise"], "concrete": s["concrete"],
             "apps": sorted(s["apps"]),
             "workaround_hits": s["workaround"], "payment_hits": s["payment"],
@@ -507,13 +670,23 @@ def build_cards(cat, stats, today):
 def render_card_md(card, star=False):
     sc = card["score"]
     head = "★ " if star else ""
+    res = card.get("resonance") or {}
+    if res.get("enabled"):
+        if res.get("cross_source"):
+            res_line = (f"持续性：既往快照中出卡 {res.get('persistence_weeks', 0)} 次；"
+                        f"跨源共振：HN 本周亦命中该簇 {res.get('hn_matched', 0)} 条（评论＋HN 双源）")
+        else:
+            res_line = (f"持续性：既往快照中出卡 {res.get('persistence_weeks', 0)} 次；"
+                        f"跨源共振：无（HN 本周 0 匹配，仅评论源）")
+    else:
+        res_line = "持续性/跨源共振：冷启动期停算（快照攒满 4 周后启用）"
     lines = [f"### {head}{card['id']} {card['headline']}",
              f"- 分类：{card['pain_zh']}（{card['pain_en']}）｜类型：{card['opportunity_type']}",
              f"- 痛点分 **{sc['total']}/6（冷启动期）**（频次 {sc['freq']}/强度 {sc['intensity']}/未被满足 {sc['unmet']}）"
              f"｜证据强度 {card['evidence_strength']}/2（具体型评论 {card['concrete']} 条，噪声另计 {card['noise']} 条）",
              f"- 计数证据：{card['count']} 条 1–3 星评论命中，覆盖 App：{', '.join(card['apps']) or '—'}"
              f"；土办法语言 {card['workaround_hits']} 条、付费语言 {card['payment_hits']} 条、未解决标记 {card['unresolved_hits']} 条",
-             f"- 跨应用共振：{len(card['apps'])} 个 App（喂未被满足度判定，不单列计分）；持续性/跨源共振：冷启动期停算（快照攒满 4 周后启用）",
+             f"- 跨应用共振：{len(card['apps'])} 个 App（喂未被满足度判定，不单列计分）；{res_line}",
              f"- 资产契合：人工标记位——{card['asset_hint']}",
              f"- 可触达人群：{card['audience']}",
              f"- 报价假设：{card['price_hypothesis']}",
@@ -557,12 +730,28 @@ def main():
     os.makedirs(args.report_dir, exist_ok=True)
     prior_snapshots = len([f for f in os.listdir(args.data_dir)
                            if f.startswith("painscout-") and f.endswith(".json")])
+    # Single source of truth for the resonance gate (fixed 2026-12-07):
+    # enabled once 4 weekly snapshots exist; header, cards and snapshot
+    # below all read this flag — never a second hard-coded claim.
+    resonance_enabled = prior_snapshots >= RESONANCE_GATE_SNAPSHOTS
+    prior_history = (prior_card_history(args.data_dir, today)
+                     if resonance_enabled else {})
 
     all_cards, per_cat_stats = [], {}
     for cat in cats:
-        stats = analyse_category(cat, pages)
-        cards, observed = build_cards(cat, stats, today)
-        per_cat_stats[cat["key"]] = {"stats": stats, "observed": observed}
+        per_cat_stats[cat["key"]] = {"stats": analyse_category(cat, pages)}
+    # Second pass: re-probe apps whose first probe came back empty, after
+    # a gap — the reviews feed flips state on a minutes timescale, so a
+    # later retry with the fallback UA class can recover apps the first
+    # pass lost (diagnosed 2026-12-07). Merged before scoring, so
+    # recovered reviews count exactly like first-pass ones.
+    recovered = reprobe_failed_apps(
+        {k: v["stats"] for k, v in per_cat_stats.items()}, cats, pages)
+    for cat in cats:
+        stats = per_cat_stats[cat["key"]]["stats"]
+        cards, observed = build_cards(cat, stats, today, resonance={
+            "enabled": resonance_enabled, "prior_history": prior_history})
+        per_cat_stats[cat["key"]]["observed"] = observed
         for c in cards:
             c["_cat_order"] = cats.index(cat)
         all_cards.extend(cards)
@@ -571,21 +760,39 @@ def main():
     ranked = sorted(all_cards, key=lambda c: (-c["score"]["total"], -c["count"]))
     star_ids = {c["id"] + c["category"] for c in ranked[:3]}
 
+    if resonance_enabled:
+        resonance_note = ("持续性与跨源共振已启用（本期为第 %d 期快照，快照已攒满 4 周；"
+                          "持续性=该簇既往出卡周数，跨源共振=HN 本周亦命中该簇，均不计分，仅证据）。"
+                          % (prior_snapshots + 1))
+    else:
+        resonance_note = ("持续性与跨源共振在快照攒满 4 周前停算"
+                          f"（本期为第 {prior_snapshots + 1} 期快照）。")
     lines = [f"# PainScout Weekly — {today}",
              "Demand-side module of PaidScout: what users curse, counted — the supply side (charts) lives in the daily PaidScout report.",
              "",
              "口径：自动数据源只有 App Store 评论 RSS（US/CN，取 1–3 星）＋ HN Algolia 官方 API。"
              "Reddit、Google Play 永不进自动管道；V2EX 无免登录关键词检索接口，列 T3 人工、本期未接入。"
-             "评分是冷启动 6 分制（频次/强度/未被满足，各 0–2，≥4 出卡）；持续性与跨源共振在快照攒满 4 周前停算。"
+             "评分是冷启动 6 分制（频次/强度/未被满足，各 0–2，≥4 出卡）；" + resonance_note +
              "资产契合为人工标记位，不计分。评论量与计数全部来自本轮实跑，不估算下载/收入。",
              ""]
     if FAILURES:
-        lines.append(f"- FETCH FAILURES ({len(FAILURES)}): " + " | ".join(FAILURES[:8]))
+        lines.append(f"- FETCH FAILURES ({len(FAILURES)}): " + " | ".join(FAILURES))
+        lines.append("")
+    if recovered:
+        lines.append(f"- SECOND PASS recovered {sum(r['fetched'] for r in recovered)} reviews from "
+                     f"{len(recovered)} app(s) after a {SECOND_PASS_GAP_S}s gap: " +
+                     ", ".join(f"{r['app']} (+{r['fetched']})" for r in recovered))
         lines.append("")
     lines.append("## 样本总账")
     lines.append("| 品类 | 抓取评论 | 1–3 星留存 | HN 命中（痛点匹配） | 出卡 |")
     lines.append("|---|---|---|---|---|")
-    snapshot = {"date": today, "version": VERSION, "categories": {}, "cards": []}
+    snapshot = {"date": today, "version": VERSION,
+                "resonance": {"enabled": resonance_enabled,
+                              "prior_snapshots": prior_snapshots,
+                              "gate": f"攒满 {RESONANCE_GATE_SNAPSHOTS} 周快照后启用",
+                              "note": "持续性=该簇在既往快照中出卡周数；跨源共振=HN 本周亦命中该簇；均不计分，仅证据"},
+                "second_pass": {"gap_s": SECOND_PASS_GAP_S, "recovered": recovered},
+                "categories": {}, "cards": []}
     for cat in cats:
         st = per_cat_stats[cat["key"]]["stats"]
         hn_hits = sum(v["hits"] for v in st["hn"].values())
@@ -599,10 +806,11 @@ def main():
             "classes": {k: {"count": v["count"], "noise": v["noise"],
                             "workaround": v["workaround"], "payment": v["payment"],
                             "unresolved": v["unresolved"], "concrete": v["concrete"],
+                            "hn_matched": (st.get("hn_matched") or {}).get(k, 0),
                             "apps": sorted(v["apps"])}
                         for k, v in st["classes"].items()}}
     lines.append("")
-    lines.append(f"（本轮为第 {prior_snapshots + 1} 期快照；持续性/跨源共振 {( '已启用' if prior_snapshots >= 4 else '仍停算，攒满 4 周后启用')}）")
+    lines.append(f"（本轮为第 {prior_snapshots + 1} 期快照；持续性/跨源共振 {('已启用' if resonance_enabled else '仍停算，攒满 4 周后启用')}）")
     lines.append("")
 
     if ranked:
@@ -674,7 +882,8 @@ def main():
                                           "cards": len([x for x in all_cards if x["category"] == c["key"]])}
                               for c in cats},
                "cards_total": len(all_cards),
-               "failures": FAILURES, "report": report_path, "snapshot": snap_path}
+               "failures": FAILURES, "second_pass_recovered": recovered,
+               "report": report_path, "snapshot": snap_path}
     print(json.dumps(summary, ensure_ascii=False, indent=1))
     if FAILURES:
         sys.exit(1)

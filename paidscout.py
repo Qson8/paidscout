@@ -11,7 +11,10 @@ using only Apple's official free feeds):
     rank movement, new entries, rating-count delta (= download-velocity proxy),
     price changes, version updates
   - tracks keyword search positions for a watchlist (ASO signal)
-  - probes the recent-reviews feed of watchlist apps (review velocity)
+  - probes the recent-reviews feed of watchlist apps (review velocity),
+    flagging probes that go silent for >= 7 days
+  - reports fixed 3/7/30-day velocity windows (never a hand-computed window)
+    and flags rank-vs-velocity divergence (e.g. rank down 22 but +60/day)
   - applies offline / big-company heuristics as a first-pass filter
 
 What it deliberately does NOT do: fabricate download or revenue estimates.
@@ -28,6 +31,21 @@ import argparse, json, os, sqlite3, sys, time, traceback, urllib.parse, urllib.r
 from datetime import date as date_cls
 
 VERSION = "0.3.0"
+
+# Review-feed empty shells (diagnosed 2026-12-07, first fixed in
+# painscout.py, now applied to the daily watchlist probe — same feed,
+# same failure): Apple's customerreviews RSS returns an entry-less shell
+# (HTTP 200, valid JSON, no entries) per (app, storefront, UA class,
+# time) — the same URL+UA flips full/empty within ~10 minutes, and a
+# browser UA sometimes returns a full feed where the script UA gets a
+# shell. Not a ban (no 403/429). The fallback UA is the one a real
+# browser sends; it is only tried after the honest PaidScout identifier
+# gets an empty shell. Primary stays the honest identifier on every
+# first attempt.
+REVIEW_UA_PRIMARY = "PaidScout/" + VERSION + " (+https://github.com/Qson8/paidscout)"
+REVIEW_UA_FALLBACK = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                      "AppleWebKit/537.36 (KHTML, like Gecko) "
+                      "Chrome/120.0 Safari/537.36")
 
 DEFAULT_CONFIG = {
     "countries": ["us", "cn"],
@@ -80,10 +98,11 @@ DEFAULT_CONFIG = {
 
 FAILURES = []
 
-def fetch_json(url, retries=3, timeout=25):
+def fetch_json(url, retries=3, timeout=25, headers=None):
+    hdrs = dict(headers) if headers else {"User-Agent": REVIEW_UA_PRIMARY}
     for attempt in range(retries):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "PaidScout/" + VERSION + " (+https://github.com/Qson8/paidscout)"})
+            req = urllib.request.Request(url, headers=hdrs)
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as e:
@@ -103,6 +122,90 @@ def fetch_json(url, retries=3, timeout=25):
                 return None
             time.sleep(2 * (attempt + 1) + 1)
     return None
+
+
+def _reviews_shell(data):
+    """True when a reviews-RSS payload carries no review entries at all
+    (entry-less shell: HTTP 200, valid JSON, feed without entries)."""
+    if not data:
+        return True
+    entries = (data.get("feed") or {}).get("entry") or []
+    return not any("im:rating" in e for e in entries)
+
+
+def _fetch_probe_page(app_id, cc, headers):
+    url = (f"https://itunes.apple.com/{cc}/rss/customerreviews/id={app_id}"
+           "/sortBy=mostRecent/json")
+    return fetch_json(url, headers=headers)
+
+
+def fetch_review_probe(app_id, cc, label, prefer_fallback=False):
+    """Page-1 recent-review probe for one watchlist app.
+    Returns (count, latest_review_date) or (None, "") on failure — NULL
+    is a failed fetch, never a zero.
+
+    Escalation (same diagnosis as painscout.py, 2026-12-07): page 1
+    retries spaced (4s, 8s) and then with the fallback UA class before
+    the probe is recorded as failed. prefer_fallback=True (second pass)
+    tries the fallback UA first with no long waits — the gap already
+    happened between passes. A still-empty feed lists its failure once.
+    """
+    ua_order = ([{"User-Agent": REVIEW_UA_FALLBACK}, {"User-Agent": REVIEW_UA_PRIMARY}]
+                if prefer_fallback else
+                [{"User-Agent": REVIEW_UA_PRIMARY}, {"User-Agent": REVIEW_UA_FALLBACK}])
+    attempts = ([(0, ua_order[0]), (0, ua_order[1])] if prefer_fallback else
+                [(0, ua_order[0]), (4, ua_order[0]), (8, ua_order[1])])
+    data = None
+    for wait, headers in attempts:
+        if wait:
+            time.sleep(wait)
+        data = _fetch_probe_page(app_id, cc, headers) or data
+        if not _reviews_shell(data):
+            break
+    n, latest = None, ""
+    if data and data.get("feed", {}).get("entry"):
+        entries = [e for e in data["feed"]["entry"] if "im:rating" in e]
+        if entries:
+            n = len(entries)
+            dates = [e.get("updated", {}).get("label", "") for e in entries]
+            latest = max(dates) if dates else ""
+    if n is None:
+        entry = f"review probe empty: {label} ({cc}) id={app_id}"
+        if entry not in FAILURES:
+            FAILURES.append(entry)
+    time.sleep(0.4)
+    return n, latest
+
+
+# Gap before the second pass (2026-12-07 diagnosis): the reviews feed
+# flips full/empty on a minutes timescale, so a re-probe a minute later
+# can recover apps the first pass lost. 45s keeps the daily run short.
+SECOND_PASS_GAP_S = 45
+
+
+def reprobe_failed_probes(conn, today, failed):
+    """Second pass over watchlist apps whose first probe came back empty:
+    after a gap, re-fetch each once with the fallback UA first and write
+    any recovered probe into the same review_probe row. Returns recovery
+    records {app, cc, n, latest}; a matching failure entry is withdrawn
+    on recovery, so the report never claims a failure for an app that
+    delivered."""
+    recovered = []
+    if not failed:
+        return recovered
+    time.sleep(SECOND_PASS_GAP_S)
+    for app_id, cc, label in failed:
+        n, latest = fetch_review_probe(app_id, cc, label, prefer_fallback=True)
+        if n is None:
+            continue
+        conn.execute("INSERT OR REPLACE INTO review_probe VALUES (?,?,?,?,?)",
+                     (today, cc, app_id, n, latest))
+        entry = f"review probe empty: {label} ({cc}) id={app_id}"
+        if entry in FAILURES:
+            FAILURES.remove(entry)
+        recovered.append({"app": label, "cc": cc, "n": n, "latest": latest})
+    return recovered
+
 
 def db_connect(db_path):
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
@@ -143,13 +246,23 @@ def legacy_chart(cc, collection, limit, genre=None):
     return out
 
 def marketing_chart(cc, chart, limit):
-    url = f"https://rss.marketingtools.apple.com/api/v2/{cc}/apps/{chart}/{limit}/apps.json"
-    data = fetch_json(url)
-    out = []
-    if data and data.get("feed", {}).get("results"):
-        for i, r in enumerate(data["feed"]["results"], 1):
-            out.append((str(r["id"]), i))
-    return out
+    """MarketingTools discovery feed with degraded fallback (2026-12-07):
+    full limit first, then a smaller limit (20). Returns (rows, note)
+    where note describes the fallback taken ('' when the full fetch
+    worked). A total failure returns ([], 'failed') and is recorded in
+    FAILURES — the legacy chart is the primary source, so a MarketingTools
+    outage never affects the daily report."""
+    for attempt_limit in (limit, 20):
+        url = f"https://rss.marketingtools.apple.com/api/v2/{cc}/apps/{chart}/{attempt_limit}/apps.json"
+        data = fetch_json(url, retries=2)
+        if data and data.get("feed", {}).get("results"):
+            out = []
+            for i, r in enumerate(data["feed"]["results"], 1):
+                out.append((str(r["id"]), i))
+            note = "" if attempt_limit == limit else f"degraded to limit={attempt_limit}"
+            return out, note
+    FAILURES.append(f"marketing {cc} {chart}: feed failed at limit={limit} and limit=20 (legacy chart unaffected)")
+    return [], "failed"
 
 def lookup_batch(cc, ids):
     out = {}
@@ -211,15 +324,52 @@ def free_earners(grossing, free, meta_cc):
     out.sort(key=lambda r: r["grank"])
     return out
 
-def window_trend(rows, windows=(7, 30, 90)):
+# Fixed trend windows (2026-12-07): the engine reports exactly these three
+# per-day velocities, each labelled with its real span; the daily report
+# quotes them verbatim instead of hand-computing its own window — a 3-day
+# hand trend once disagreed with the engine's figure for Pulsie
+# (2026-12-07 daily: 3d +7.7/d vs engine +9.2/d). A window is reported
+# only when the history actually supports it.
+TREND_WINDOWS = (3, 7, 30)
+
+
+def _window_velocity(rows, window):
+    """Per-day rating velocity over one fixed window, or None when the
+    history does not support it. rows: [(date, rating_count)], newest
+    first. The baseline is the newest observation at or before
+    (newest - window); the real span is reported alongside, so a sparse
+    history never yields a fake '3d' figure."""
+    from datetime import date as _d, timedelta as _td
+    if len(rows) < 2:
+        return None
+    d_new, rc_new = rows[0]
+    d_new_dt = _d.fromisoformat(d_new)
+    span_total = (d_new_dt - _d.fromisoformat(rows[-1][0])).days
+    if span_total < window:
+        return None
+    target = d_new_dt - _td(days=window)
+    for d, rc in rows:
+        if _d.fromisoformat(d) <= target:
+            span = (d_new_dt - _d.fromisoformat(d)).days
+            if span >= 2:
+                return ((rc_new - rc) / span, span)
+            return None
+    return None
+
+
+def window_trends(rows, windows=TREND_WINDOWS):
+    """{window: (per_day, span) or None} for every fixed window."""
+    return {w: _window_velocity(rows, w) for w in windows}
+
+
+def window_trend(rows, windows=TREND_WINDOWS):
     """Windowed rating velocity from observations [(date, rating_count)],
     newest first, all strictly before today. Picks the longest window the
     history actually supports and reports the real span alongside — a 12-day
-    history yields a (12d) figure, never a fake '30d' one. The baseline is
-    the newest observation at or before (newest - window). Returns
-    (per_day, span_days) or None when history is too thin (< 2 points or
-    span < 2 days). No backfill exists: Apple's free feeds are snapshots,
-    so windows fill in only as daily runs accumulate."""
+    history yields a (12d) figure, never a fake '30d' one. Falls back to
+    the full available span when no fixed window is supported. No backfill
+    exists: Apple's free feeds are snapshots, so windows fill in only as
+    daily runs accumulate."""
     from datetime import date as _d, timedelta as _td
     if len(rows) < 2:
         return None
@@ -229,17 +379,122 @@ def window_trend(rows, windows=(7, 30, 90)):
     if span_total < 2:
         return None
     for w in sorted(windows, reverse=True):
-        if span_total < w:
-            continue
-        target = d_new_dt - _td(days=w)
-        for d, rc in rows:
-            if _d.fromisoformat(d) <= target:
-                span = (d_new_dt - _d.fromisoformat(d)).days
-                if span >= 2:
-                    return ((rc_new - rc) / span, span)
-                break
+        r = _window_velocity(rows, w)
+        if r is not None:
+            return r
     d_old, rc_old = rows[-1]
     return ((rc_new - rc_old) / span_total, span_total)
+
+
+def divergence_flag(drank, per_day, noise):
+    """Rank-vs-velocity divergence (2026-12-07): the chart rank and the
+    rating-count velocity point in opposite directions with material size
+    — e.g. Super C80 fell 22 ranks while gaining +60/day. Usually a
+    rating-prompt pulse after a version update, not sustained sales.
+    Fires only on moves >= 8 ranks; small moves are chart noise.
+    drank: previous rank minus current rank (+ = climbed)."""
+    if drank is None or noise or per_day is None:
+        return ""
+    if drank <= -8 and per_day >= 10:
+        return "DIVERGE rank down but ratings up"
+    if drank >= 8 and per_day < 5:
+        return "DIVERGE rank up but ratings flat"
+    return ""
+
+
+# Review-probe silence threshold (2026-12-07): a probe whose newest seen
+# review is this many days old is flagged SILENT in the report — e.g.
+# PixCake's probe sat on 2026-11-25 for 12 days without anyone noticing.
+PROBE_STALE_DAYS = 7
+
+
+def is_noise_delta(rcount, delta, interval_days):
+    """Small-base apps: tiny deltas are rating-prompt noise, not signal."""
+    return (rcount is not None and delta is not None
+            and rcount < 1000 and abs(delta) / (interval_days or 1) < 5)
+
+
+def baseline_per_day(rows, min_deltas=3, max_days=30):
+    """Per-app baseline velocity: the median daily rating-count delta
+    over recent history (up to max_days), robust to single-day spikes.
+    Negative deltas are version resets, not velocity — excluded. Returns
+    (per_day, span_days) or None when fewer than min_deltas daily deltas
+    exist. No backfill: only stored runs count."""
+    from datetime import date as _d
+    if len(rows) < 2:
+        return None
+    deltas = []
+    last_idx = 0
+    for i, ((d1, rc1), (d2, rc2)) in enumerate(zip(rows, rows[1:])):
+        span = (_d.fromisoformat(d1) - _d.fromisoformat(d2)).days
+        if span < 1 or rc1 is None or rc2 is None:
+            continue
+        dv = (rc1 - rc2) / span
+        if dv < 0:
+            continue  # version reset, not velocity
+        deltas.append(dv)
+        last_idx = i + 1
+        if len(deltas) >= max_days:
+            break
+    if len(deltas) < min_deltas:
+        return None
+    deltas.sort()
+    n = len(deltas)
+    med = deltas[n // 2] if n % 2 == 1 else (deltas[n // 2 - 1] + deltas[n // 2]) / 2
+    span_days = (_d.fromisoformat(rows[0][0]) - _d.fromisoformat(rows[last_idx][0])).days
+    return (med, span_days)
+
+
+def baseline_deviation(per_day, baseline, delta):
+    """Today's velocity vs the app's own baseline (median daily delta).
+    SPIKE: today >= max(10/d, 2x baseline) with baseline >= 3/d.
+    FADE: baseline >= 5/d and today <= half the baseline.
+    Negative deltas (version resets) never trigger FADE — the reset
+    annotation covers them."""
+    if per_day is None or baseline is None or delta is None or delta < 0:
+        return ""
+    if baseline >= 3 and per_day >= max(10.0, 2 * baseline):
+        return "SPIKE"
+    if baseline >= 5 and per_day <= 0.5 * baseline:
+        return "FADE"
+    return ""
+
+
+def probe_status(conn, today, cc, app_id, stale_days=PROBE_STALE_DAYS):
+    """Review-probe silence state for one watchlist app.
+    Returns (state, detail) with state in {'ok', 'stale', 'failed',
+    'failed_streak', 'no_history'}. NULL is always a failed probe, never
+    a zero — a streak of NULLs is reported as such. 'stale' fires when
+    the newest review the probe has ever seen is >= stale_days old."""
+    from datetime import date as _d
+    rows = conn.execute(
+        "SELECT run_date, page1_reviews, latest_review_date FROM review_probe "
+        "WHERE country=? AND app_id=? AND run_date<=? ORDER BY run_date DESC LIMIT 30",
+        (cc, app_id, today)).fetchall()
+    if not rows:
+        return ("no_history", "no probe history")
+    today_row = rows[0] if rows[0][0] == today else None
+    if today_row is not None and today_row[1] is None:
+        streak = 0
+        for r in rows:
+            if r[1] is None:
+                streak += 1
+            else:
+                break
+        if streak > 1:
+            return ("failed_streak", f"probe failed {streak} runs in a row (feed returned nothing — not a zero)")
+        return ("failed", "probe failed this run (feed returned nothing — not a zero)")
+    latest = None
+    for r in rows:
+        if r[2]:
+            latest = r[2][:10]
+            break
+    if not latest:
+        return ("failed", "probe returned reviews but no dated review seen")
+    days = (_d.fromisoformat(today) - _d.fromisoformat(latest)).days
+    if days >= stale_days:
+        return ("stale", f"no new review for {days}d (latest {latest})")
+    return ("ok", f"newest review {days}d ago ({latest})")
 
 def previous_run_date(conn, today):
     row = conn.execute("SELECT MAX(run_date) FROM chart_rank WHERE run_date < ?", (today,)).fetchone()
@@ -270,6 +525,7 @@ def main():
     prev = previous_run_date(conn, today)
     all_ids = {cc: set() for cc in countries}
     legacy_paid, disagreements = {}, {}
+    marketing_notes = {}
     grossing_maps, free_maps = {}, {}
     chart_rows = []
 
@@ -291,7 +547,10 @@ def main():
         for app_id, rank, *_rest in legacy_chart(cc, "topfreeapplications", limit):
             chart_rows.append((today, "legacy", cc, "topfree", 0, app_id, rank))
             free_maps[cc][app_id] = rank
-        mp = dict(marketing_chart(cc, "top-paid", limit))
+        mp_rows, mp_note = marketing_chart(cc, "top-paid", limit)
+        if mp_note:
+            marketing_notes[cc] = mp_note
+        mp = dict(mp_rows)
         for app_id, rank in mp.items():
             chart_rows.append((today, "marketing", cc, "toppaid", 0, app_id, rank))
             all_ids[cc].add(app_id)
@@ -335,6 +594,7 @@ def main():
         conn.commit()
 
     kw_hits = []
+    probe_recovered = []
     if not args.quick:
         watch_pairs = {(a, c) for a, c, _l in watchlist}
         for cc, kws in keywords.items():
@@ -356,23 +616,16 @@ def main():
                 # Apple's published guidance for the Search API is ~20
                 # calls/minute — stay safely under it.
                 time.sleep(3.2)
+        failed_probes = []
         for app_id, cc, label in watchlist:
-            url = f"https://itunes.apple.com/{cc}/rss/customerreviews/id={app_id}/sortBy=mostRecent/json"
-            data = fetch_json(url, retries=3)
             # NULL means "probe failed / feed returned nothing" — it must stay
             # distinguishable from a true zero, or the time series is poisoned.
-            n, latest = None, ""
-            if data and data.get("feed", {}).get("entry"):
-                entries = [e for e in data["feed"]["entry"] if "im:rating" in e]
-                if entries:
-                    n = len(entries)
-                    dates = [e.get("updated", {}).get("label", "") for e in entries]
-                    latest = max(dates) if dates else ""
+            n, latest = fetch_review_probe(app_id, cc, label)
             if n is None:
-                FAILURES.append(f"review probe empty: {label} ({cc}) id={app_id}")
+                failed_probes.append((app_id, cc, label))
             conn.execute("INSERT OR REPLACE INTO review_probe VALUES (?,?,?,?,?)",
                          (today, cc, app_id, n, latest))
-            time.sleep(0.4)
+        probe_recovered = reprobe_failed_probes(conn, today, failed_probes)
         conn.commit()
 
     def prev_meta(cc, app_id):
@@ -401,18 +654,29 @@ def main():
         return s
 
     def is_noise(rcount, delta):
-        # Small-base apps: tiny deltas are rating-prompt noise, not signal.
-        return rcount is not None and delta is not None and rcount < 1000 and abs(delta) / (interval_days or 1) < 5
+        return is_noise_delta(rcount, delta, interval_days)
+
+    _hist_cache = {}
+    def history_rows(cc, app_id):
+        key = (cc, app_id)
+        if key not in _hist_cache:
+            _hist_cache[key] = conn.execute(
+                "SELECT run_date, rating_count FROM app_meta WHERE country=? AND app_id=? AND run_date<? "
+                "AND rating_count IS NOT NULL ORDER BY run_date DESC LIMIT 100", (cc, app_id, today)).fetchall()
+        return _hist_cache[key]
 
     def trend(cc, app_id):
-        rows = conn.execute(
-            "SELECT run_date, rating_count FROM app_meta WHERE country=? AND app_id=? AND run_date<? "
-            "AND rating_count IS NOT NULL ORDER BY run_date DESC LIMIT 100", (cc, app_id, today)).fetchall()
-        r = window_trend(rows)
-        if r is None:
-            return "—"
-        v, span = r
-        return f"{v:+.1f}/d ({span}d)"
+        t = window_trends(history_rows(cc, app_id))
+        parts = []
+        for w in TREND_WINDOWS:
+            v = t[w]
+            if v is None:
+                parts.append(f"{w}d —")
+            elif v[1] != w:
+                parts.append(f"{w}d {v[0]:+.1f} ({v[1]}d)")
+            else:
+                parts.append(f"{w}d {v[0]:+.1f}")
+        return " · ".join(parts)
 
     def grossing_days(cc, app_id):
         row = conn.execute(
@@ -429,14 +693,16 @@ def main():
              ""]
     for note in disagreements.values():
         lines.append(f"- CROSS-SOURCE: {note}")
+    for cc, note in marketing_notes.items():
+        lines.append(f"- MARKETING: {cc} top-paid {note} (legacy chart unaffected)")
     if FAILURES:
-        lines.append(f"- FETCH FAILURES ({len(FAILURES)}): " + " | ".join(FAILURES[:6]))
+        lines.append(f"- FETCH FAILURES ({len(FAILURES)}): " + " | ".join(FAILURES))
     lines.append("")
     counts = {}
-    highlights = {"new": [], "climb": [], "gain": []}
+    highlights = {"new": [], "climb": [], "gain": [], "divergent": [], "spike": [], "fade": []}
     for cc in countries:
         lines.append(f"## {cc.upper()} — Top Paid (legacy chart)")
-        lines.append("| # | App | Seller | Price | Rating (count) | Δratings | Δ/day | Trend (window) | Rank Δ | Price/Ver Δ | Offline | Indie? |")
+        lines.append("| # | App | Seller | Price | Rating (count) | Δratings | Δ/day | Trend 3d / 7d / 30d | Rank Δ | Price/Ver Δ | Offline | Indie? |")
         lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
         counts[cc] = len(legacy_paid[cc])
         for app_id, rank, price, name, genre_name, summary in legacy_paid[cc][:limit]:
@@ -453,7 +719,13 @@ def main():
             if is_noise(rcount, delta):
                 pd += " (noise)"
             pr = prev_rank(cc, app_id)
-            drank = f"{pr - rank:+d}" if pr else ("NEW" if prev else "—")
+            drank_int = (pr - rank) if pr else None
+            drank = f"{drank_int:+d}" if drank_int is not None else ("NEW" if prev else "—")
+            pd_val = (delta / interval_days) if delta is not None and interval_days else None
+            div = divergence_flag(drank_int, pd_val, is_noise(rcount, delta))
+            if div:
+                drank += f" ({div})"
+                highlights["divergent"].append(f"{cc.upper()} {app_name}: rank {pr}→{rank} but {pd}")
             pv = "—"
             if pm:
                 bits = []
@@ -469,6 +741,12 @@ def main():
                     highlights["climb"].append((pr - rank, f"{cc.upper()} {app_name}: #{pr}→#{rank}"))
                 if delta is not None and delta > 0 and not is_noise(rcount, delta):
                     highlights["gain"].append((delta / (interval_days or 1), f"{cc.upper()} {app_name}: {fmt_delta(delta)} ratings ({pd})"))
+                base = baseline_per_day(history_rows(cc, app_id))
+                dev = baseline_deviation(pd_val, base[0] if base else None, delta)
+                if dev == "SPIKE":
+                    highlights["spike"].append(f"{cc.upper()} {app_name}: {pd} vs baseline {base[0]:+.1f}/d")
+                elif dev == "FADE":
+                    highlights["fade"].append(f"{cc.upper()} {app_name}: {pd} vs baseline {base[0]:+.1f}/d")
             lines.append(f"| {rank} | {app_name} | {seller or '?'} | {m.get('price', price)} | "
                          f"{m.get('averageUserRating') or '?'} ({rcount if rcount is not None else '?'}) | {dr} | {pd} | {trend(cc, app_id)} | {drank} | {pv} | {off} | "
                          f"{'big-co' if is_big(seller, cfg['big_companies']) else 'indie?'} |")
@@ -497,7 +775,28 @@ def main():
                              f"{e['frank'] or '—'} | {grossing_days(cc, e['app_id'])} | {e['genre']} | {off} | "
                              f"{'big-co' if is_big(e['seller'], cfg['big_companies']) else 'indie?'} |")
         lines.append("")
-    if prev and (highlights["new"] or highlights["climb"] or highlights["gain"]):
+    # Watchlist baselines (computed before Highlights renders, displayed
+    # after the probe section): each watchlist app's own median daily
+    # rating delta, so a spike/fade is judged against the app itself.
+    watch_baselines = []
+    if prev:
+        for app_id, cc, label in watchlist:
+            base = baseline_per_day(history_rows(cc, app_id))
+            trow = conn.execute("SELECT rating_count FROM app_meta WHERE run_date=? AND country=? AND app_id=?",
+                                (today, cc, app_id)).fetchone()
+            prow = conn.execute("SELECT rating_count FROM app_meta WHERE run_date=? AND country=? AND app_id=?",
+                                (prev, cc, app_id)).fetchone()
+            pdv, delta_w = None, None
+            if trow and prow and trow[0] is not None and prow[0] is not None:
+                delta_w = trow[0] - prow[0]
+                pdv = delta_w / (interval_days or 1)
+            dev = baseline_deviation(pdv, base[0] if base else None, delta_w)
+            if dev == "SPIKE":
+                highlights["spike"].append(f"{cc.upper()} {label} (watchlist): {pdv:+.1f}/d vs baseline {base[0]:+.1f}/d")
+            elif dev == "FADE":
+                highlights["fade"].append(f"{cc.upper()} {label} (watchlist): {pdv:+.1f}/d vs baseline {base[0]:+.1f}/d")
+            watch_baselines.append((label, cc, base, pdv))
+    if prev and (highlights["new"] or highlights["climb"] or highlights["gain"] or highlights["divergent"] or highlights["spike"] or highlights["fade"]):
         lines.append("## Highlights (auto-extracted)")
         for h in highlights["new"][:8]:
             lines.append(f"- NEW: {h}")
@@ -505,24 +804,56 @@ def main():
             lines.append(f"- CLIMB: {h}")
         for _v, h in sorted(highlights["gain"], reverse=True)[:5]:
             lines.append(f"- RATING GAIN: {h}")
+        for h in highlights["divergent"][:5]:
+            lines.append(f"- DIVERGENT: {h} — rank and rating velocity disagree; usually a rating-prompt pulse after a version update, not sustained sales. Watch the next day.")
+        for h in highlights["spike"][:5]:
+            lines.append(f"- BASELINE SPIKE: {h} — today >= 2x the app's own median daily rate.")
+        for h in highlights["fade"][:5]:
+            lines.append(f"- BASELINE FADE: {h} — today <= half the app's own median daily rate.")
         lines.append("")
     if kw_hits:
         lines.append("## Watchlist keyword ranks (iTunes Search API, approximate)")
         lines += [f"- {h}" for h in kw_hits]
         lines.append("")
     lines.append("## Watchlist review probe (page-1 recent reviews)")
+    lines.append(f"Stale threshold: no new review for >= {PROBE_STALE_DAYS} days is flagged SILENT; "
+                 "a NULL probe is a failed fetch, never a zero.")
+    if probe_recovered:
+        lines.append("Second-pass probe recovery (45s gap, fallback UA first): " +
+                     ", ".join(f"{r['app']} ({r['cc']}): {r['n']} reviews" for r in probe_recovered) + ".")
     for app_id, cc, label in watchlist:
         row = conn.execute("SELECT page1_reviews, latest_review_date FROM review_probe WHERE run_date=? AND country=? AND app_id=?",
                            (today, cc, app_id)).fetchone()
-        if row:
-            if row[0] is None:
-                lines.append(f"- {label} ({cc}): probe failed (feed returned nothing — not a zero)")
-            else:
-                lines.append(f"- {label} ({cc}): {row[0]} reviews on page 1, latest {row[1] or 'n/a'}")
+        state, detail = probe_status(conn, today, cc, app_id)
+        if not row:
+            lines.append(f"- {label} ({cc}): no probe this run")
+        elif row[0] is None:
+            lines.append(f"- {label} ({cc}): {detail}")
+        else:
+            flag = " — SILENT" if state == "stale" else ""
+            lines.append(f"- {label} ({cc}): {row[0]} reviews on page 1, latest {row[1][:10] if row[1] else 'n/a'}"
+                         f" ({detail}){flag}")
     lines.append("")
+    if watch_baselines:
+        lines.append("## Watchlist baselines (median daily rating delta, before today)")
+        lines.append("Baseline = median daily rating-count delta over recent history (up to 30d, "
+                     "version-reset negatives excluded). A spike/fade flag fires only when today deviates "
+                     ">= 2x from baseline (spike: today >= max(10/d, 2x)) or falls to <= half "
+                     "(fade: baseline >= 5/d). Apps with no stored history show '—'.")
+        for label, cc, base, pdv in watch_baselines:
+            today_s = f"{pdv:+.1f}/d" if pdv is not None else "—"
+            if base:
+                lines.append(f"- {label} ({cc}): baseline {base[0]:+.1f}/d over {base[1]}d; today {today_s}")
+            else:
+                lines.append(f"- {label} ({cc}): baseline — (history too thin); today {today_s}")
+        lines.append("")
     lines.append("Notes: rating-count delta and rank movement are velocity proxies, not download/revenue numbers. "
                  "Negative delta usually means the rating count reset with a new version, not negative sales. "
                  "Deltas under ~5/day on apps with <1,000 ratings are marked (noise) — do not read into them. "
+                 "Trend columns are the fixed 3d / 7d / 30d windows, each labelled with its real span "
+                 "(— when the history does not support that window); quote them verbatim, do not hand-compute "
+                 "a different window. DIVERGE flags rank-vs-velocity disagreement (>= 8 ranks against "
+                 ">= +10/d, or rank up >= 8 with flat ratings). "
                  "Cross-app delta comparison is indicative only (rating-prompt intensity differs by category). "
                  "No panel data = no fabricated estimates.")
     report_path = os.path.join(args.report_dir, f"report-{today}.md")

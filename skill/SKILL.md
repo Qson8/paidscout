@@ -108,12 +108,26 @@ noise, not demand.
 Reading the deltas (engine ≥0.2.0 already annotates these — respect them):
 a **negative** delta usually means the rating count reset with a new app
 version, not negative sales; deltas are normalised **per day** when runs are
-more than a day apart, and a windowed trend column (7/30/90 days, always
-labelled with its real span) smooths Apple's batched rating updates;
+more than a day apart, and fixed 3/7/30-day trend columns (each labelled
+with its real span; — when the history does not support that window)
+smooth Apple's batched rating updates — quote the engine's windows verbatim
+in dailies, never hand-compute a different window;
 deltas under ~5/day on apps with fewer than 1,000 ratings are
 marked **(noise)** — never build an argument on them. Deltas are comparable
 across days for the *same* app; across apps and categories they are only
-indicative, because rating-prompt intensity differs.
+indicative, because rating-prompt intensity differs. A **DIVERGE** flag means
+a rank move of ≥8 places points opposite to the rating velocity (rank down
+but ≥+10/day, or rank up with flat ratings) — usually a rating-prompt pulse
+after a version update, not sustained sales. **BASELINE SPIKE / FADE**
+compare today against the app's own baseline (median daily delta over up to
+30 days, version-reset negatives excluded): spike is today ≥ max(10/d, 2x
+baseline), fade is today ≤ half a baseline of ≥5/d. A review probe with no
+new review for ≥7 days is flagged **SILENT**; a NULL probe is a failed
+fetch, never a zero. The daily probe uses the same empty-shell escalation
+as PainScout (2026-12-07): page 1 retries spaced (4s, 8s) then a
+browser-UA fallback, failed probes re-probed once after a 45s gap;
+recovered probes merge into the same row and the failure entry is
+withdrawn.
 
 ## Report shape
 
@@ -152,15 +166,25 @@ that enter the same candidate pool.
   (workaround & paid-language inside the cluster) / unmet (cross-app spread +
   unresolved markers), each 0–2; **≥4 generates a card**. Evidence strength
   (concrete vs. noise) is printed on the card but not scored; asset fit is a
-  human checkbox, not a score. Persistence and cross-source resonance stay
-  **off** until 4 weekly snapshots exist. The engine systematically scores
+  human checkbox, not a score. Persistence and cross-source resonance are
+  **display-only evidence, never scored**, and switch on once 4 weekly
+  snapshots exist (snapshot #4 was 2026-11-23): persistence = the number of
+  prior snapshots in which the cluster also became a card; cross-source
+  resonance = HN hits the same pain class this week (per-class counts in the
+  snapshot). Before the gate opens, header, card text and snapshot all say
+  "off" — the 2026-11-30 issue once claimed both states at once while
+  computing neither; the gate is now a single flag. The engine systematically scores
   lower than a human deep-read — treat it as a weekly monitor and tripwire,
   not a replacement for interviews or paid tests.
 - **Noise rule:** pure price rage and pure feature wishes are downweighted as
   noise; workaround language ("I use a spreadsheet instead") and paid language
   count at full weight — willingness-to-pay evidence outranks anger volume.
 - **Honesty rules:** an empty review feed is a fetch failure (NULL ≠ zero
-  reviews) and is reported as such, never as "no complaints". Quotes on cards
+  reviews) and is reported as such, never as "no complaints". Empty shells
+  are retried with a spaced UA escalation and a 45s-gap second pass before
+  scoring (diagnosed 2026-12-07: the shell varies by app/storefront/
+  UA-class/time, not a ban); recovered reviews count normally and the
+  withdrawn failure is removed from the report. Quotes on cards
   are de-identified (authors are never parsed; links/emails scrubbed) and the
   public edition strips quotes entirely. Never describe the pipeline as
   "fully automated multi-source" — the automated sources are exactly the two

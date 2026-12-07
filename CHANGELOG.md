@@ -1,5 +1,70 @@
 # Changelog
 
+## Unreleased — 2026-12-07 (signal quality + B段; VERSION stays 0.3.0)
+
+- **Fixed 3/7/30-day trend windows.** The trend column no longer picks the
+  longest of 7/30/90 — the report now prints all three fixed windows, each
+  only when the history supports it, labelled with its real span. Dailies
+  quote the engine's windows verbatim instead of hand-computing their own:
+  the 2026-12-07 daily's hand-computed 3-day trend for Pulsie (+7.7/d)
+  disagreed with the engine's figure (+9.2/d over a 4-day fallback span),
+  because the two used different windows and baselines.
+- **DIVERGE flag.** A rank move of ≥8 places pointing opposite to the
+  rating velocity is flagged in the rank column and in Highlights — e.g.
+  Super C80 fell 22 ranks while gaining +60/day (2026-12-07). Usually a
+  rating-prompt pulse after a version update, not sustained sales.
+- **Review-probe silence alerts.** A probe whose newest seen review is ≥7
+  days old is flagged SILENT (PixCake sat on 2026-11-25 for 12 days); a
+  NULL probe is still a failed fetch, never a zero, and consecutive NULL
+  runs are counted as a streak.
+- **MarketingTools degraded fallback.** The discovery feed now retries at
+  full limit, then at limit=20, then records a failure — the legacy chart
+  is primary, so an outage (2026-12-04 US) never affects the daily report.
+- **PainScout resonance gate fixed.** The 2026-11-30 issue claimed
+  "enabled" in the header and "still off" in the card text while computing
+  neither. Header, card text and snapshot now read a single gate flag
+  (enabled once 4 weekly snapshots exist; snapshot #4 was 2026-11-23).
+  Cards carry a `resonance` field — persistence (prior snapshots in which
+  the cluster also became a card) and cross-source resonance (HN hits the
+  same class this week, with per-class counts in the snapshot). Display-only
+  evidence, never scored; the cold-start 6-point scale and the ≥4 card line
+  are untouched.
+- **PainScout review-feed empty shells (diagnosed 2026-12-07).** The
+  2026-12-07 issue came back 9/9 empty; live probing showed the
+  customerreviews RSS returns an entry-less shell (HTTP 200, valid JSON,
+  no entries) per app/storefront/UA-class/time — the same URL+UA flips
+  full/empty within minutes, and a browser UA sometimes returns a full
+  feed where the script UA gets a shell (Headspace US: script UA 4/4
+  empty, browser UA 4/4 full). Not a ban (no 403/429; Lookup and HN work
+  in the same run). Page 1 now retries spaced (4s, 8s) and then with a
+  browser-UA fallback; failed apps are re-probed once after a 45s gap
+  before scoring and recovered reviews merge into the same counters, with
+  the withdrawn failure removed from the report. The failure list in the
+  report header now shows all failures instead of the first 8. An empty
+  feed is still a fetch failure, never a zero.
+- **Per-app baselines (B段).** Each app's baseline is the median daily
+  rating delta over up to 30 days (version-reset negatives excluded);
+  watchlist apps carry their baselines in a dedicated report section.
+  Today ≥ max(10/d, 2x baseline) is a BASELINE SPIKE, today ≤ half a
+  baseline of ≥5/d is a BASELINE FADE. Trend naming is now 3/7/30
+  everywhere (README, METHODOLOGY, both Skills); the 90-day figure that
+  remains is days-on-grossing persistence, a count, not a velocity window.
+- **Daily watchlist probe: same empty-shell fix as PainScout.** The daily
+  review probe hit the same customerreviews shell (e.g. PixCake's probe sat
+  on 2026-11-25 for 12 days, electronic-pet-machine probes repeatedly
+  empty) but had no escalation — a single script-UA fetch, empty means
+  failed. It now uses the same mechanism verified in painscout.py: page 1
+  retries spaced (4s, 8s) then a browser-UA fallback, failed probes
+  re-probed once after a 45s gap with the fallback UA first, recovered
+  probes written into the same review_probe row with the failure entry
+  withdrawn, and the report header lists all failures instead of the first
+  6. A NULL probe is still a failed fetch, never a zero; exit codes
+  (0/1/2/3) unchanged.
+- Tests: 112 (was 97). New: fixed-window reporting, divergence, probe
+  silence/streaks, MarketingTools fallback, noise threshold, baseline
+  median/reset-exclusion/spike/fade, PainScout resonance + prior-history,
+  reviews-shell detection, UA-escalation fallback, second-pass merge.
+
 ## 0.3.0 — 2026-11-08
 
 - **PainScout: demand-side weekly module (`painscout.py`).** Mines 1–3 star

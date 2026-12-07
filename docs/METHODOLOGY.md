@@ -37,7 +37,7 @@ differences are in the estimation layer on top:
 | Rating-count velocity | internal signal | ✔ reported as the raw delta |
 | Keyword positions | ✔ | ✔ for a watchlist (Search API, approximate) |
 | Freemium earning coverage | ✔ (estimated amounts) | △ presence only — free apps on the grossing chart are listed with persistence (days on chart); amounts are never estimated |
-| Review velocity | ✔ | △ page-1 probe for watchlist apps — Apple's reviews feed intermittently returns empty for some apps/storefronts; failures are stored as NULL (never as zero) and page-1 counts saturate at 50, so treat this as a weak signal |
+| Review velocity | ✔ | △ page-1 probe for watchlist apps — Apple's reviews feed intermittently returns empty shells for some apps/storefronts; failures are stored as NULL (never as zero), page-1 counts saturate at 50, so treat this as a weak signal; the probe escalates page 1 (spaced retries, then a browser-UA fallback) and re-probes failed apps once after a 45s gap, same mechanism as the weekly module |
 | Download estimates | model + panel | ✘ — reports velocity proxies instead |
 | Revenue estimates | model + panel | ✘ — long-tail revenue estimates can be far off (see field check) |
 
@@ -76,11 +76,22 @@ third-party estimates as a cross-reference, never as ground truth.
 - **Time windows**: Apple's free feeds are snapshots — no historical
   backfill exists anywhere in the free data. PaidScout's time dimension is
   a rolling window that starts when the engine starts (2026-11-07 for the
-  author's instance) and fills in daily: trends pick the longest supported
-  window (7/30/90 days) and always print the real span, and 'days on
-  grossing' counts distinct days present within the last 90. A (12d)
-  figure is a 12-day figure; nothing is extrapolated into a fake 90-day
-  history.
+  author's instance) and fills in daily: trends are reported for fixed
+  3/7/30-day windows (each only when the history supports it) and always
+  print the real span, and 'days on grossing' counts distinct days present
+  within the last 90 — a persistence count, not a velocity window. A (12d)
+  figure is a 12-day figure; nothing is extrapolated into a fake 30-day
+  history. Daily reports quote the engine's windows verbatim; never
+  hand-compute a different window (a hand-computed 3-day trend once
+  disagreed with the engine's figure for the same app, Pulsie 2026-12-07).
+- **Divergence & baselines**: when a rank move of ≥8 places disagrees with
+  the rating velocity (rank down but ≥+10/day, or rank up with flat
+  ratings), the report flags DIVERGE — usually a rating-prompt pulse after
+  a version update, not sustained sales. Each app also has a baseline
+  (median daily rating delta over up to 30 days, version-reset negatives
+  excluded); today ≥2x baseline (and ≥10/day) is a BASELINE SPIKE, today
+  ≤half baseline (baseline ≥5/day) is a BASELINE FADE. Watchlist apps
+  carry their baselines in a dedicated report section.
 
 ## Pain mining (PainScout, v0.3.0): how demand cards are produced
 
@@ -104,13 +115,24 @@ what users of existing apps repeatedly curse, counted from their own words.
 - **Cold-start score (6 points).** Frequency (cluster size) 0–2, intensity
   (workaround + paid language inside the cluster) 0–2, unmet need (cross-app
   spread + unresolved markers) 0–2. **≥4 → demand card.** Persistence and
-  cross-source resonance are not scored until four weekly snapshots exist.
+  cross-source resonance are display-only evidence (never scored) once four
+  weekly snapshots exist: persistence counts the prior snapshots in which
+  the cluster also became a card, cross-source resonance records whether HN
+  hits the same class this week. Before the fourth snapshot, report header,
+  card text and snapshot all say the gate is closed — and compute nothing.
+  (Fixed 2026-12-07: the 2026-11-30 issue claimed both states at once.)
   Evidence strength (concrete vs. noise share) is printed on the card, not
   scored; asset fit is a human checkbox — the engine never decides strategy.
 - **Known limits.** Apple's review RSS intermittently returns empty shells
   for some apps/storefronts; an empty feed is logged as a fetch failure,
   never as zero complaints (a whole category can be unmeasurable in a given
-  week — that is reported, not smoothed over). The "most recent" window is a
+  week — that is reported, not smoothed over). Diagnosed 2026-12-07: the
+  shell varies per app/storefront/UA-class/time — the same URL+UA flips
+  full/empty within minutes, and a browser UA sometimes returns a full feed
+  where the script UA gets a shell — so page 1 retries spaced and then with
+  a browser-UA fallback, and failed apps are re-probed once after a 45s gap
+  before scoring; recovered reviews merge into the same counters. Not a
+  ban: HTTP stays 200, no 403/429. The "most recent" window is a
   snapshot, not the review corpus; low-star reviewers are a self-selected
   sample. A demand card is an interview and paid-test entry point, never a
   build decision by itself.
